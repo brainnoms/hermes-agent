@@ -202,6 +202,31 @@ describe('session owner hints', () => {
     expect(getSessionOwnerHint('same-session')).toBeUndefined()
   })
 
+  it('resolves a cross-profile session from the ambient-scope miss', () => {
+    const bot = { connectionId: 'local', mode: 'local' as const, profile: 'donna', targetProfile: 'donna' }
+
+    setSessionOwnerHint('cross-open', bot)
+
+    // A window on the house profile showing a Bot's session: the scoped get
+    // misses its own key, and the unique hint IS the conversation's owner —
+    // read-aloud must speak the Bot's voice, not the window's house voice.
+    expect(getSessionOwnerHint('cross-open', { connectionId: 'local', profile: 'default' })).toEqual(bot)
+
+    // An ambiguous id is not disambiguated by the fallback: the ambient scope
+    // was the only witness, so a miss stays a miss.
+    setSessionOwnerHint('cross-open', {
+      connectionId: 'local',
+      mode: 'local' as const,
+      profile: 'house',
+      targetProfile: 'house'
+    })
+    expect(getSessionOwnerHint('cross-open', { connectionId: 'local', profile: 'nowhere' })).toBeUndefined()
+    // Scoped hits still answer for themselves.
+    expect(getSessionOwnerHint('cross-open', { connectionId: 'local', profile: 'house' })).toMatchObject({
+      profile: 'house'
+    })
+  })
+
   it('bounds owner hints and evicts the oldest scoped identity', () => {
     for (let index = 0; index < 257; index += 1) {
       setSessionOwnerHint(`bounded-${index}`, {

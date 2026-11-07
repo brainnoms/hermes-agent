@@ -1398,7 +1398,21 @@ export function getSessionOwnerHint(
   if (scope) {
     const entry = sessionOwnerHints.get(sessionOwnerHintKey(id, scope))
 
-    return entry ? { ...entry.route } : undefined
+    if (entry) {
+      return { ...entry.route }
+    }
+
+    // A scoped MISS is not "no owner": a session opened from another profile's
+    // list (show-all-profiles) stores its hint under its OWN route, while the
+    // window's ambient scope still names the profile the window was opened on.
+    // Returning the unique hint keeps identity-follows-conversation for that
+    // pane — voice playback included (a Bot chat's read-aloud must speak the
+    // Bot's voice, not the window's house voice). Ambiguous ids (the same
+    // session id under several owners, #92454) stay undefined: the ambient
+    // scope was the only disambiguator, so guessing would be worse.
+    const matches = [...sessionOwnerHints.values()].filter(entry => entry.id === id)
+
+    return matches.length === 1 ? { ...matches[0].route } : undefined
   }
 
   const matches = [...sessionOwnerHints.values()].filter(entry => entry.id === id)
