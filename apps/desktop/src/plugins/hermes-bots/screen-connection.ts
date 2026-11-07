@@ -76,17 +76,34 @@ export function isManagedBackend(bot: RosterRow): boolean {
 /**
  * Where `display.*` for `bot` goes. Passive resolution (the typed resolver, never
  * the throwing dispatch wrapper): a source-scoped row whose connection was deleted
- * is a settled "no screen" (null), and a v1 local bot with no registry route falls
- * back to its bare profile name.
+ * is a settled "no screen" (null). A v1 local bot with no registry route dials an
+ * explicit LOCAL descriptor rather than its bare profile name: the SDK's string
+ * overload accepts a name only while the registry holds a sole local source, so the
+ * moment a peer gateway registers — both boxes serving a profile named `default` —
+ * the bare name is ambiguous and `requestProfile` throws instead of guessing.
+ * `connectionId: 'local'` is the registry's own local-source id; the gateway store
+ * collapses it onto the primary local route, so a sole-local roster dials exactly
+ * the socket the legacy name dialed, and a multi-source roster stays unambiguous.
  */
-export function botScreenRoute(bot: RosterRow): PluginProfileRoute | string | null {
+export function botScreenRoute(bot: RosterRow): PluginProfileRoute | null {
   const resolved = resolveBotConnectionRoute(bot)
 
   if (resolved.status === 'resolved') {
     return resolved.route
   }
 
-  return resolved.status === 'not_scoped' ? bot.name : null
+  if (resolved.status === 'owner_removed') {
+    return null
+  }
+
+  const profile = bot.name?.trim() || 'default'
+
+  return {
+    connectionId: 'local',
+    mode: 'local',
+    profile,
+    targetProfile: bot.targetProfile?.trim() || profile
+  }
 }
 
 /**

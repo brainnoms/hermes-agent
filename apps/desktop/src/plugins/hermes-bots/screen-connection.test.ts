@@ -116,6 +116,24 @@ describe('displayRequest', () => {
       { viewer_id: 'v1', profile: 'home-ops' }
     )
   })
+
+  it('dials a legacy unscoped local bot through an explicit local descriptor', async () => {
+    // A v1 primary row carries no source scope, so its screen used to ride the SDK's
+    // string overload by bare profile name — a dial that throws the moment a second
+    // gateway source registers and both boxes serve `default`. The screen pins the
+    // box instead: a LOCAL descriptor the store collapses onto the primary local
+    // route, so sole-local rosters keep the exact legacy socket.
+    routeMock.mockReturnValue(null)
+    vi.mocked(host.requestProfile).mockResolvedValue({})
+
+    await displayRequest({ name: 'default' } as RosterRow, 'display.status')
+
+    expect(host.requestProfile).toHaveBeenCalledWith(
+      { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' },
+      'display.status',
+      { profile: 'default' }
+    )
+  })
 })
 
 describe('resolveScreenWsUrl', () => {

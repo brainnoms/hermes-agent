@@ -73,8 +73,14 @@ it('a portal status reply superseded by a newer status request does not move run
 
   const view = renderHook(() => useScreenPortalState(bot))
   // `displayRequest` injects the route's profile at the choke point, so the
-  // RPC carries it even when the caller passed no params (#120966).
-  expect(host.requestProfile).toHaveBeenCalledWith('ops', 'display.status', { profile: 'ops' })
+  // RPC carries it even when the caller passed no params (#120966). An unscoped
+  // v1 row dials an explicit LOCAL descriptor, never the bare name — a bare name
+  // throws the moment a second gateway source serves the same profile.
+  expect(host.requestProfile).toHaveBeenCalledWith(
+    { connectionId: 'local', mode: 'local', profile: 'ops', targetProfile: 'ops' },
+    'display.status',
+    { profile: 'ops' }
+  )
 
   // The pane opens while the portal's fetch is still in flight and asks again (newer request).
   const paneRequest = beginScreenStatusRequest(bot)

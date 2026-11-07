@@ -578,6 +578,41 @@ describe('connection-aware plugin host APIs', () => {
     await expect(host.requestProfile('research', 'profiles.list')).rejects.toThrow(/route descriptor/i)
     expect(requestGatewayForProfile).not.toHaveBeenCalled()
   })
+
+  it('dials an ambiguous local profile by descriptor once a peer gateway joins', async () => {
+    // The throw→descriptor migration pin: with the fleet at local + a peer gateway,
+    // both boxes serve a profile named `default`. The string overload refuses to guess
+    // (above); the migrated caller — e.g. the Agents screen's display.* dial — rides an
+    // explicit LOCAL descriptor and reaches THIS box, not the peer's.
+    ;(window as unknown as { hermesDesktop: unknown }).hermesDesktop = {
+      getAgentRoster: vi.fn(async () => ({
+        agents: [
+          { connectionId: 'local', profile: 'default' },
+          { connectionId: 'bob-agent', profile: 'default' }
+        ],
+        sources: [
+          { connectionId: 'local', kind: 'local', label: 'This device' },
+          { connectionId: 'bob-agent', kind: 'remote', label: 'bob-agent:8443' }
+        ]
+      }))
+    }
+
+    await expect(
+      host.requestProfile(
+        { connectionId: 'local', mode: 'local', profile: 'default', targetProfile: 'default' },
+        'display.status',
+        { profile: 'default' }
+      )
+    ).resolves.toEqual({
+      connectionId: 'local',
+      method: 'display.status',
+      params: { profile: 'default' },
+      profile: 'default'
+    })
+
+    expect(requestGatewayForAgent).toHaveBeenCalledWith('local', 'default', 'display.status', { profile: 'default' })
+    expect(requestGatewayForProfile).not.toHaveBeenCalled()
+  })
 })
 
 describe('profile-aware plugin session opens', () => {
