@@ -8,12 +8,14 @@ Lane shape (one HTTP turn = one Home Assistant pipeline run = one voice, one chi
 
 1. REFLEX PASS — raw OpenAI call on the provider catalog (``API_SERVER_VOICE_GATE_PROVIDER``,
    default ``cerebro``) with a small system envelope (persona + laws + a code-injected truth
-   snapshot: light roster + current weather) and two tools: ``execute_services``
+   snapshot: live light + switch roster + current weather) and two tools: ``execute_services``
    (HA-shaped hands) and ``escalate(stall, reason)``.
 2. BRANCHES:
    - plain content            -> returned directly (``direct``). The agent never runs.
-   - execute_services         -> executed against HA REST (domain allowlist), result read
-                                 back to the reflex for a spoken readback (``tool``).
+   - execute_services         -> executed against HA REST (domain allowlist); any call
+                                 invalidates the roster cache so the next turn reads
+                                 post-command state (WF-B1d H3), result read back to the
+                                 reflex for a spoken readback (``tool``).
    - escalate(stall, reason)  -> the authored stall is spoken through HA ``tts.speak``
                                  (side channel, same TTS entity as the pipeline answer) and
                                  the BIG BRAIN (stock ``_run_agent``) answers (``escalate``).
@@ -41,6 +43,7 @@ Env (all read per request; no restart needed to retune):
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import os
@@ -53,7 +56,12 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 _MARKER_DEFAULT = "hermes-reflex"
-_SNAPSHOT_TTL = 60.0
+# WF-B1d H3: 60 s of cache let back-to-back commands act on stale house state ("already
+# off" while they were on). 5 s sits above the cost of one /api/states per conversational
+# burst and stays near the 1–3 s Hue group-state lag; execute_services additionally
+# invalidates the cache outright (invalidate_snapshot), so the gate never acts on a house
+# it itself just changed.
+_SNAPSHOT_TTL = 5.0
 _REFLEX_MAX_ROUNDS = 2
 _REFLEX_HISTORY_TAIL = 6
 _REFLEX_HISTORY_CAP = 400
@@ -157,6 +165,24 @@ def completion_to_sse(response):
 
 # -- Truth snapshot (code ground truth, orbit law: the model never invents entities) ----------
 
+# F2 honesty guard: a spoken answer must never carry a literal tool-call marker
+# ("[tool: execute_services → ok]") — the marker is plumbing, and a `direct` reply
+# wearing one narrated a success it never earned.
+_TOOL_MARKER_RE = re.compile(r"\[\s*tool\b", re.IGNORECASE)
+
+
+def envelope_clock(now: Optional[float] = None) -> str:
+    """One-line current local wall-clock/date for the truth envelope (H4/H5). Computed
+    per-turn, never cached with the 60 s snapshot: `what time is it` must quote the live
+    minute, not a stale snapshot."""
+    dt = datetime.datetime.fromtimestamp(time.time() if now is None else now)
+    meridiem = "AM" if dt.hour < 12 else "PM"
+    hour12 = dt.hour % 12 or 12
+    tz = dt.tzname()
+    return (f"Right now: {dt:%A}, {dt:%B} {dt.day}, {dt.year}, {hour12}:{dt.minute:02d} {meridiem}"
+            + (f" {tz}" if tz else ""))
+
+
 async def _ha_get(ha_url: str, token: str, path: str, cfg: GateConfig):
     import aiohttp
     async with aiohttp.ClientSession() as session:
@@ -169,7 +195,8 @@ async def _ha_get(ha_url: str, token: str, path: str, cfg: GateConfig):
 
 
 async def truth_snapshot(cfg: GateConfig) -> str:
-    """Light roster + weather.now, cached ~60 s. Empty string on failure (reflex escalates
+    """Light + switch roster + weather.now, cached ~5 s and invalidated on every
+    execute_services (see invalidate_snapshot). Empty string on failure (reflex escalates
     entity questions instead when the roster is missing — honest, not apocryphal)."""
     if not cfg.ha_url or not cfg.ha_token:
         return ""
@@ -182,7 +209,11 @@ async def truth_snapshot(cfg: GateConfig) -> str:
             lines = []
             for ent in states:
                 eid = ent.get("entity_id", "")
-                if eid.startswith("light."):
+                # WF-B1d H2: switch.* is commandable household truth too — the family's
+                # daily "living room floor lamp" is switch.living_room_living_room_floor_lamp,
+                # and a light-only roster made the reflex stall by asking. Friendly names
+                # lie about rooms; the entity_id in every line is the tie-breaker.
+                if eid.startswith("light.") or eid.startswith("switch."):
                     name = (ent.get("attributes") or {}).get("friendly_name") or eid
                     lines.append(f"- {name}: {eid} ({ent.get('state')})")
                 elif eid == "weather.home":
@@ -199,12 +230,22 @@ async def truth_snapshot(cfg: GateConfig) -> str:
             return str(_SNAPSHOT_CACHE["text"] or "")
 
 
+def invalidate_snapshot() -> None:
+    """WF-B1d H3: any house change made through the gate ages the truth cache to zero —
+    lazily refetched under its own lock on the next turn. No lock needed here: a plain
+    float store is atomic on the event loop, and racing a fetch just refreshes twice."""
+    _SNAPSHOT_CACHE["fetched_at"] = 0.0
+
+
 # -- Reflex LLM pass --------------------------------------------------------------------------
 
 _REFLEX_SYSTEM = """You are Reflex, the instant voice of the Minowicz household. Your answers are SPOKEN: \
 one or two short plain sentences, no lists, no markdown, no invented facts.
 Rules:
-- Time and date are known to you from your context; answer them directly, no tool.
+- The "Right now:" line below is the current local time and date, true at this turn. Answer \
+time/date questions from it directly, no tool; never invent a different one.
+- Your answer is SPOKEN words only: never write tool-call markers or logs in it \
+(e.g. nothing like "[tool: execute_services → ok]").
 - The house device list below is the ONLY truth about entities. For a home command on a listed \
 device (turn on/off, set scene, etc.), call execute_services with an exact entity_id from the list. \
 Never guess an entity_id that is not listed.
@@ -411,7 +452,11 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
         headers["X-Hermes-Session-Key"] = str(gateway_session_key)
 
     snapshot = await truth_snapshot(cfg)
-    messages = [{"role": "system", "content": _REFLEX_SYSTEM + "\n\nHouse device list:\n" + (snapshot or "(roster unavailable — escalate device questions)")}
+    system = (_REFLEX_SYSTEM
+              + "\n\n" + envelope_clock()
+              + "\nHouse device list:\n"
+              + (snapshot or "(roster unavailable — escalate device questions)"))
+    messages = [{"role": "system", "content": system}
                 ] + _history_tail(history, user_text) + [{"role": "user", "content": user_text}]
     tools = [_EXECUTE_TOOL, _ESCALATE_TOOL]
 
@@ -473,6 +518,13 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
                     raise RuntimeError("reflex returned empty content without a tool call")
                 # A readback after a executed service counts as the TOOL route (the reflex
                 # acted on the house), not the pure-direct lane.
+                if not turn["tool_calls"] and _TOOL_MARKER_RE.search(content):
+                    # F2 honesty law: `direct` with a tool marker narrated an action it
+                    # never called — an unearned success. Fail open to the big brain,
+                    # which can actually earn it; never ship the fiction spoken.
+                    turn["stall"] = _DEFAULT_STALL
+                    return await escalate_result(f"direct tool-marker leakage: {content[:80]}",
+                                                 failopen=True)
                 return finish(content, "tool" if turn["tool_calls"] else "direct", data.get("usage"))
 
             call = calls[0]

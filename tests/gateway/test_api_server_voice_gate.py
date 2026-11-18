@@ -191,6 +191,82 @@ def test_completion_to_sse_single_burst():
     assert chunks[2]["usage"]["total_tokens"] == 11
 
 
+@pytest.mark.asyncio
+async def test_direct_answer_carries_clock_date_envelope(monkeypatch):
+    # WF-B1d H4/H5: the reflex system envelope must state the live local clock+date,
+    # or `direct` time answers hallucinate ("10:00 AM" at 10:21).
+    seen = {}
+
+    async def _capture(cfg, messages, tools):
+        seen["system"] = messages[0]["content"]
+        return {"choices": [{"message": {"role": "assistant", "content": "It is 9:41 pm."}}]}
+    monkeypatch.setattr(vg, "_reflex_llm", _capture)
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    adapter = _Adapter()
+    await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "what time is it"},
+                         user_message="what time is it", history=[], completion_id="c7",
+                         model_name="hermes-reflex", created=1, session_id="s1",
+                         gateway_session_key=None)
+    import datetime as _dt
+    now = _dt.datetime.now()
+    system = seen["system"]
+    assert "Right now:" in system
+    assert now.strftime("%A") in system and f"{now.day}," in system and str(now.year) in system
+
+
+def test_envelope_clock_format_deterministic():
+    from datetime import datetime as _dt
+    ts = _dt(2026, 11, 18, 22, 5).timestamp()
+    line = vg.envelope_clock(ts)
+    assert line.startswith("Right now: Wednesday, November 18, 2026, 10:05 PM")
+
+
+@pytest.mark.asyncio
+async def test_direct_tool_marker_fails_open(monkeypatch):
+    # WF-B1d F2: a `direct` reply wearing a [tool: ...] marker with ZERO tool calls
+    # narrated an unearned success — fail open to the big brain, never ship the fiction.
+    monkeypatch.setattr(vg, "_reflex_llm", _llm_plain(
+        "Living room lights off [tool: execute_services → ok]"))
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text: None)
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(),
+                                run_kwargs={"user_message": "living room lights off"},
+                                user_message="living room lights off", history=[],
+                                completion_id="c8", model_name="hermes-reflex", created=1,
+                                session_id="s1", gateway_session_key=None)
+    assert "big brain" in _content(resp)          # the big brain answered, not the marker
+    assert len(adapter.calls) == 1
+    assert vg._STATS["direct"] == 0 and vg._STATS["failopen"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tool_route_readback_keeps_marker_without_escalating(monkeypatch):
+    # The marker is forbidden on `direct` only; a readback that DID call the service
+    # stays on the tool route even if the marker leaks into its prose.
+    async def _fake_llm(cfg, messages, tools):
+        if any(m.get("role") == "tool" for m in messages):
+            return {"choices": [{"message": {"role": "assistant",
+                                             "content": "Entry light on [tool: execute_services → ok]."}}]}
+        return {"choices": [{"message": _tool_call(
+            "execute_services", {"domain": "light", "service": "turn_on",
+                                 "service_data": {"entity_id": "light.front_entry"}})}]}
+    monkeypatch.setattr(vg, "_reflex_llm", _fake_llm)
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    async def _fake_call(cfg, domain, service, data):
+        return f"Called {domain}.{service} on {data['entity_id']}."
+    monkeypatch.setattr(vg, "_ha_call_service", _fake_call)
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(),
+                                run_kwargs={"user_message": "turn on the entry light"},
+                                user_message="turn on the entry light", history=[],
+                                completion_id="c10", model_name="hermes-reflex", created=1,
+                                session_id="s1", gateway_session_key=None)
+    assert "Entry light on" in _content(resp)
+    assert adapter.calls == []
+    assert vg._STATS["tool"] == 1 and vg._STATS["failopen"] == 0
+
+
 def _noop_snapshot():
     async def _snap(cfg):
         return "- Test light: light.test (off)"
