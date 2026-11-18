@@ -965,14 +965,23 @@ class OpenAICompatRoutesMixin:
         # marker model gets reflex-first routing — a small envelope answers routine turns,
         # execute_services hands act on the house, and an `escalate` TOOL CALL (countable) hands
         # the turn to the big brain (_run_agent below), authored stall already spoken.
-        # Non-streaming only; stream requests with the marker take the ordinary lane.
+        # Streaming marker requests are served the same turn as one SSE burst
+        # (completion_to_sse): HA's extended_openai_conversation always streams, and a
+        # gate that only caught non-stream traffic would never see a real voice turn.
         from gateway.platforms import api_server_voice_gate as _voice_gate
         _vg_cfg = _voice_gate.load_config()
-        if _vg_cfg.enabled() and not stream and model_name == _vg_cfg.marker:
-            return await _voice_gate.handle_turn(
+        if _vg_cfg.enabled() and model_name == _vg_cfg.marker:
+            # WF-B1c: stream-parsing voice clients (HA extended_openai_conversation
+            # hardcodes stream=true) get the same reflex-first turn; the finished
+            # completion goes out as one SSE burst so the gate is not bypassed by
+            # the wire format alone.
+            _vg_resp = await _voice_gate.handle_turn(
                 self, _vg_cfg, run_kwargs=run_kwargs, user_message=user_message,
                 history=history, completion_id=completion_id, model_name=model_name,
                 created=created, session_id=session_id, gateway_session_key=gateway_session_key)
+            if stream:
+                return _voice_gate.completion_to_sse(_vg_resp)
+            return _vg_resp
         if stream:
             _stream_q = ThreadSafeAsyncQueue()
             # tool_call_ids with an emitted "running": a "completed" without one (internal/

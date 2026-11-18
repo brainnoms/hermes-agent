@@ -126,6 +126,35 @@ def chat_response(completion_id: str, model_name: str, created: int, content: st
     return web.json_response(payload, headers=headers or {"X-Hermes-Voice-Gate": "1"})
 
 
+def completion_to_sse(response):
+    """Wrap a finished chat-completion web.Response as a single-chunk SSE body.
+
+    WF-B1c: HA's extended_openai_conversation hardcodes ``stream: true``, so a
+    voice lane that only answered non-stream requests would send every real turn
+    back around the gate. The whole completion is known at return time (the stall
+    was already spoken mid-turn), so one legal SSE burst — role delta, content
+    delta, finish chunk, usage chunk, ``[DONE]`` — is all a stream-parsing client
+    needs. Buffered body, no incremental tokens.
+    """
+    import json as _json
+    from aiohttp import web
+    payload = _json.loads(response.text)
+    base = {"id": payload["id"], "object": "chat.completion.chunk",
+            "created": payload["created"], "model": payload["model"]}
+    chunk_role = dict(base, choices=[{"index": 0,
+                                      "delta": {"role": "assistant", "content": ""},
+                                      "finish_reason": None}])
+    chunk_text = dict(base, choices=[{
+        "index": 0,
+        "delta": {"content": payload["choices"][0]["message"]["content"]},
+        "finish_reason": "stop"}])
+    chunk_usage = dict(base, choices=[], usage=payload.get("usage") or {})
+    body = "".join("data: " + _json.dumps(c) + "\n\n"
+                   for c in (chunk_role, chunk_text, chunk_usage)) + "data: [DONE]\n\n"
+    headers = {k: v for k, v in response.headers.items() if k.lower() != "content-type"}
+    return web.Response(text=body, content_type="text/event-stream", headers=headers)
+
+
 # -- Truth snapshot (code ground truth, orbit law: the model never invents entities) ----------
 
 async def _ha_get(ha_url: str, token: str, path: str, cfg: GateConfig):

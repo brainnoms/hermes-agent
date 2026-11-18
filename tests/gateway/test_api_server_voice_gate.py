@@ -172,6 +172,25 @@ async def test_stats_routing_rate():
     assert rate["escalation_rate"] == pytest.approx(0.3)
 
 
+def test_completion_to_sse_single_burst():
+    # WF-B1c: HA extended_openai_conversation hardcodes stream=true — a marker
+    # request that streams must still be served by the gate, as one legal SSE burst.
+    import json as _json
+    resp = vg.chat_response("c9", "hermes-reflex", 123, "It's raining later.",
+                            usage={"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11})
+    sse = vg.completion_to_sse(resp)
+    assert sse.content_type == "text/event-stream"
+    assert sse.headers.get("X-Hermes-Voice-Gate") == "1"
+    lines = [l for l in (sse.text or "").split("\n\n") if l.startswith("data: ")]
+    assert lines[-1] == "data: [DONE]"
+    chunks = [_json.loads(l[len("data: "):]) for l in lines[:-1]]
+    assert chunks[0]["object"] == "chat.completion.chunk"
+    assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+    assert chunks[1]["choices"][0]["delta"]["content"] == "It's raining later."
+    assert chunks[1]["choices"][0]["finish_reason"] == "stop"
+    assert chunks[2]["usage"]["total_tokens"] == 11
+
+
 def _noop_snapshot():
     async def _snap(cfg):
         return "- Test light: light.test (off)"
