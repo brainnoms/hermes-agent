@@ -554,7 +554,12 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
                 except Exception as exc:
                     logger.warning("[voice-gate] service call failed: %s", exc)
                     turn["stall"] = _DEFAULT_STALL
+                    invalidate_snapshot()  # partial application still lies as stale truth
                     return await escalate_result(f"service failed: {exc}")
+                # WF-B1d H3: the house just changed — the cached truth dies here so the
+                # next turn cannot read a pre-command snapshot and claim "already off"
+                # over lights this very call switched.
+                invalidate_snapshot()
                 messages = messages + [
                     {"role": "assistant", "content": None,
                      "tool_calls": [{"id": call.get("id") or f"call_{round_no}",

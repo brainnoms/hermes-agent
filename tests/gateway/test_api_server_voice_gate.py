@@ -3,6 +3,7 @@
 The reflex LLM and HA REST are stubbed at the module seam; the gate logic itself
 (branching, round budget, allowlist, escalation-as-tool-call, metrics) runs for real.
 """
+import asyncio
 import json
 
 import pytest
@@ -271,3 +272,80 @@ def _noop_snapshot():
     async def _snap(cfg):
         return "- Test light: light.test (off)"
     return _snap
+
+
+# -- WF-B1d H2/H3: truth-snapshot roster + freshness ------------------------------------------
+
+
+def _reset_snapshot(monkeypatch):
+    """Isolate the real snapshot cache per test: empty contents and an unbound lock
+    (each pytest-asyncio test runs in its own event loop)."""
+    monkeypatch.setitem(vg._SNAPSHOT_CACHE, "lock", asyncio.Lock())
+    monkeypatch.setitem(vg._SNAPSHOT_CACHE, "text", "")
+    monkeypatch.setitem(vg._SNAPSHOT_CACHE, "fetched_at", 0.0)
+
+
+@pytest.mark.asyncio
+async def test_roster_carries_switch_domain_not_just_lights(monkeypatch):
+    # WF-B1d H2: the household's daily "living room floor lamp" is
+    # switch.living_room_living_room_floor_lamp; a light-only roster hid a device
+    # the reflex could command, and it stalled by asking (battery rows #1-#3).
+    async def _states(ha_url, token, path, cfg):
+        return [
+            {"entity_id": "light.living_room_living_room", "state": "on",
+             "attributes": {"friendly_name": "Living Room"}},
+            {"entity_id": "switch.living_room_living_room_floor_lamp", "state": "off",
+             "attributes": {"friendly_name": "Living Room Floor Lamp"}},
+            {"entity_id": "sensor.water_heater_temp", "state": "54", "attributes": {}},
+        ]
+    monkeypatch.setattr(vg, "_ha_get", _states)
+    _reset_snapshot(monkeypatch)
+    snap = await vg.truth_snapshot(_cfg(ha_url="http://ha.test", ha_token="t"))
+    assert "switch.living_room_living_room_floor_lamp" in snap
+    assert "light.living_room_living_room" in snap
+    assert "sensor.water_heater_temp" not in snap  # read-only domains stay out of the roster
+
+
+@pytest.mark.asyncio
+async def test_execute_services_kills_stale_roster_before_next_turn(monkeypatch):
+    # WF-B1d H3: the 60 s cache let a follow-up turn act on the pre-command house —
+    # "living room lights are already off" while they were on, once even narrating a
+    # success with no call. After any execute_services (success OR failure) the gate
+    # must not serve the snapshot it just changed.
+    house = {"switch.living_room_living_room_floor_lamp": "off"}
+    fetches = {"n": 0}
+
+    async def _states(ha_url, token, path, cfg):
+        fetches["n"] += 1
+        return [{"entity_id": e, "state": s, "attributes": {"friendly_name": "Floor Lamp"}}
+                for e, s in house.items()]
+
+    async def _call(cfg, domain, service, data):
+        house[data["entity_id"]] = "on" if service == "turn_on" else "off"
+        return f"Called {domain}.{service} on {data['entity_id']}; result: {data['entity_id']}."
+
+    async def _fake_llm(cfg, messages, tools):
+        if any(m.get("role") == "tool" for m in messages):
+            return {"choices": [{"message": {"role": "assistant", "content": "Floor lamp on."}}]}
+        return {"choices": [{"message": _tool_call(
+            "execute_services", {"domain": "switch", "service": "turn_on",
+                                 "service_data": {"entity_id": "switch.living_room_living_room_floor_lamp"}})}]}
+
+    monkeypatch.setattr(vg, "_reflex_llm", _fake_llm)
+    monkeypatch.setattr(vg, "_ha_get", _states)
+    monkeypatch.setattr(vg, "_ha_call_service", _call)
+    _reset_snapshot(monkeypatch)
+    cfg = _cfg(ha_url="http://ha.test", ha_token="t")
+    resp = await vg.handle_turn(_Adapter(), cfg,
+                                run_kwargs={"user_message": "turn on the living room floor lamp"},
+                                user_message="turn on the living room floor lamp", history=[],
+                                completion_id="c11", model_name="hermes-reflex", created=1,
+                                session_id="s1", gateway_session_key=None)
+    assert "Floor lamp on." in _content(resp)
+    assert house["switch.living_room_living_room_floor_lamp"] == "on"
+    assert vg._STATS["tool"] == 1 and vg._STATS["escalate"] == 0
+    # The consecutive turn's roster must be refetched, not served the pre-command cache.
+    n_after = fetches["n"]
+    snap = await vg.truth_snapshot(cfg)
+    assert fetches["n"] == n_after + 1
+    assert "Floor Lamp: switch.living_room_living_room_floor_lamp (on)" in snap
