@@ -961,6 +961,18 @@ class OpenAICompatRoutesMixin:
         # above still applies; it grants no internal ingress or control authority.
         if provided_session_id and body.get("hermes_notification_category") == "diagnostic":
             run_kwargs["notification_category"] = "diagnostic"
+        # WF-B1c two-brain voice gate (wake-forge Design.md §5): a caller that names the reflex
+        # marker model gets reflex-first routing — a small envelope answers routine turns,
+        # execute_services hands act on the house, and an `escalate` TOOL CALL (countable) hands
+        # the turn to the big brain (_run_agent below), authored stall already spoken.
+        # Non-streaming only; stream requests with the marker take the ordinary lane.
+        from gateway.platforms import api_server_voice_gate as _voice_gate
+        _vg_cfg = _voice_gate.load_config()
+        if _vg_cfg.enabled() and not stream and model_name == _vg_cfg.marker:
+            return await _voice_gate.handle_turn(
+                self, _vg_cfg, run_kwargs=run_kwargs, user_message=user_message,
+                history=history, completion_id=completion_id, model_name=model_name,
+                created=created, session_id=session_id, gateway_session_key=gateway_session_key)
         if stream:
             _stream_q = ThreadSafeAsyncQueue()
             # tool_call_ids with an emitted "running": a "completed" without one (internal/

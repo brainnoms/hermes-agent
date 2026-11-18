@@ -1585,6 +1585,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             ("POST", "/api/sessions/{session_id}/chat/stream", self._handle_session_chat_stream),
             ("POST", "/api/sessions/{session_id}/model", self._handle_session_model_lock),
             ("POST", "/v1/chat/completions", self._handle_chat_completions),
+            ("GET", "/v1/voice_gate/stats", self._handle_voice_gate_stats),
             ("POST", "/v1/responses", self._handle_responses),
             ("GET", "/v1/responses/{response_id}", self._handle_get_response),
             ("DELETE", "/v1/responses/{response_id}", self._handle_delete_response),
@@ -2332,6 +2333,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             _model(alias, route_cfg.get("model", alias), model_name)
             for alias, route_cfg in self._model_routes.items() if alias != model_name)
         return web.json_response({"object": "list", "data": models})
+
+    async def _handle_voice_gate_stats(self, request: web.Request) -> web.Response:
+        """GET /v1/voice_gate/stats — WF-B1c routing counters (reflex-first two-brain lane).
+
+        Countable escalation per Design.md §5: `escalate` is a tool call, so the routing
+        rate is a metric. Unauthenticated like /v1/models: aggregate counters only."""
+        from gateway.platforms import api_server_voice_gate as _voice_gate
+        return web.json_response(_voice_gate.stats_snapshot())
 
     @_require_auth
     async def _handle_model_options(self, request: web.Request) -> web.Response:

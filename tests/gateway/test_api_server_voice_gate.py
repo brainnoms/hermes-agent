@@ -1,0 +1,178 @@
+"""WF-B1c voice-gate unit tests: reflex-first routing branches, fail-open law, counters.
+
+The reflex LLM and HA REST are stubbed at the module seam; the gate logic itself
+(branching, round budget, allowlist, escalation-as-tool-call, metrics) runs for real.
+"""
+import json
+
+import pytest
+
+from gateway.platforms import api_server_voice_gate as vg
+
+
+class _Adapter:
+    """Stub big brain: ``_run_agent`` returns the shape the real lane returns."""
+
+    def __init__(self, reply="The big brain says: partly cloudy tomorrow."):
+        self.reply = reply
+        self.calls = []
+
+    async def _run_agent(self, **kwargs):
+        self.calls.append(kwargs)
+        return ({"final_response": self.reply}, {"prompt_tokens": 3, "completion_tokens": 4})
+
+
+def _cfg(**over):
+    cfg = vg.GateConfig()
+    for k, v in over.items():
+        setattr(cfg, k, v)
+    cfg.metrics_path = ""  # no JSONL writes in unit tests
+    return cfg
+
+
+def _content(msg):
+    return json.loads(msg.body.decode())["choices"][0]["message"]["content"]
+
+
+def _llm_plain(text):
+    async def _fake(cfg, messages, tools):
+        return {"choices": [{"message": {"role": "assistant", "content": text}}]}
+    return _fake
+
+
+def _llm_seq(*msgs):
+    it = iter(msgs)
+
+    async def _fake(cfg, messages, tools):
+        return {"choices": [{"message": next(it)}]}
+    return _fake
+
+
+def _tool_call(name, args, call_id="call_0"):
+    return {"role": "assistant", "content": None,
+            "tool_calls": [{"id": call_id, "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+
+@pytest.fixture(autouse=True)
+def _reset_stats():
+    for key in vg._STATS:
+        vg._STATS[key] = 0
+
+
+@pytest.mark.asyncio
+async def test_direct_answer_never_touches_big_brain(monkeypatch):
+    monkeypatch.setattr(vg, "_reflex_llm", _llm_plain("It is 9:41 pm."))
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "what time is it"},
+                                user_message="what time is it", history=[], completion_id="c1",
+                                model_name="hermes-reflex", created=1, session_id="s1",
+                                gateway_session_key=None)
+    assert "9:41" in _content(resp)
+    assert adapter.calls == []  # the agent never ran
+    assert vg._STATS["direct"] == 1 and vg._STATS["turns"] == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_services_reads_back_without_big_brain(monkeypatch):
+    async def _fake_llm(cfg, messages, tools):
+        # first round asks for a service call; second round reads it back
+        called = any(m.get("role") == "tool" for m in messages)
+        if called:
+            return {"choices": [{"message": {"role": "assistant", "content": "Entry light on."}}]}
+        return {"choices": [{"message": _tool_call(
+            "execute_services", {"domain": "light", "service": "turn_on",
+                                 "service_data": {"entity_id": "light.front_entry"}})}]}
+    monkeypatch.setattr(vg, "_reflex_llm", _fake_llm)
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    executed = []
+
+    async def _fake_call(cfg, domain, service, data):
+        executed.append((domain, service, data["entity_id"]))
+        return f"Called {domain}.{service} on {data['entity_id']}; result: {data['entity_id']}."
+    monkeypatch.setattr(vg, "_ha_call_service", _fake_call)
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "turn on the entry light"},
+                                user_message="turn on the entry light", history=[], completion_id="c2",
+                                model_name="hermes-reflex", created=1, session_id="s1",
+                                gateway_session_key=None)
+    assert "Entry light on." in _content(resp)
+    assert executed == [("light", "turn_on", "light.front_entry")]
+    assert adapter.calls == []
+    assert vg._STATS["tool"] == 1 and vg._STATS["tool_calls_execute_services"] == 1
+
+
+@pytest.mark.asyncio
+async def test_escalate_is_a_countable_tool_call(monkeypatch):
+    monkeypatch.setattr(vg, "_reflex_llm", _llm_seq(_tool_call(
+        "escalate", {"stall": "Let me check the forecast.", "reason": "forecast"})))
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    spoken = []
+
+    def _fake_stall(cfg, text):
+        spoken.append(text)
+    monkeypatch.setattr(vg, "_speak_stall", _fake_stall)
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(stall_mode="side"),
+                                run_kwargs={"user_message": "will it rain tomorrow",
+                                            "requested_model": "hermes-reflex"},
+                                user_message="will it rain tomorrow", history=[], completion_id="c3",
+                                model_name="hermes-reflex", created=1, session_id="s1",
+                                gateway_session_key=None)
+    assert "big brain" in _content(resp)
+    assert spoken == ["Let me check the forecast."]        # authored stall spoken, not canned
+    assert len(adapter.calls) == 1
+    # the marker model name must NOT reach the agent as a real model
+    assert "requested_model" not in adapter.calls[0]
+    assert vg._STATS["escalate"] == 1 and vg._STATS["tool_calls_escalate"] == 1
+
+
+@pytest.mark.asyncio
+async def test_out_of_envelope_domain_escalates(monkeypatch):
+    monkeypatch.setattr(vg, "_reflex_llm", _llm_seq(_tool_call(
+        "execute_services", {"domain": "homeassistant", "service": "restart", "service_data": {}})))
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text: None)
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "restart the router"},
+                                user_message="restart the router", history=[], completion_id="c4",
+                                model_name="hermes-reflex", created=1, session_id="s1",
+                                gateway_session_key=None)
+    assert len(adapter.calls) == 1 and "big brain" in _content(resp)
+    assert vg._STATS["escalate"] == 1
+
+
+@pytest.mark.asyncio
+async def test_reflex_failure_fails_open_to_big_brain(monkeypatch):
+    async def _down(cfg, messages, tools):
+        raise RuntimeError("cerebro down")
+    monkeypatch.setattr(vg, "_reflex_llm", _down)
+    monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
+    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text: None)
+    adapter = _Adapter()
+    resp = await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "hello"},
+                                user_message="hello", history=[], completion_id="c5",
+                                model_name="hermes-reflex", created=1, session_id="s1",
+                                gateway_session_key=None)
+    assert len(adapter.calls) == 1 and "big brain" in _content(resp)
+    assert vg._STATS["failopen"] == 1 and vg._STATS["reflex_errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_marker_disabled_via_empty_env(monkeypatch):
+    monkeypatch.setenv("API_SERVER_VOICE_GATE_MODEL", "")
+    assert not vg.load_config().enabled()
+
+
+@pytest.mark.asyncio
+async def test_stats_routing_rate():
+    vg._STATS.update({"turns": 10, "direct": 6, "tool": 1, "escalate": 2, "failopen": 1})
+    rate = vg.stats_snapshot()["routing_rate"]
+    assert rate["escalation_rate"] == pytest.approx(0.3)
+
+
+def _noop_snapshot():
+    async def _snap(cfg):
+        return "- Test light: light.test (off)"
+    return _snap
