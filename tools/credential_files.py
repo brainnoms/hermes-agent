@@ -278,8 +278,14 @@ def _safe_skills_path(skills_dir: Path) -> str:
 
 def iter_skills_files(container_base: str = "/root/.hermes") -> list[dict[str, str]]:
     """Per-file entries for all skills files (for backends that upload individually)."""
+    # Substrate convention (t_6ab035eb, legion family-skills): a symlinked skills home is a
+    # git checkout the REMOTE host owns. file_sync's session-start push rm'd the remote
+    # symlink and re-uploaded the whole tree (silently overwriting fresher git content),
+    # while sync_back refused to extract the absolute-path symlink. For symlinked roots
+    # the git clone is the record — exclude them from per-file sync.
     return [_mount(item, f"{container_root}/{item.relative_to(host_dir).as_posix()}")
             for host_dir, container_root in _skill_dir_roots(container_base)
+            if not host_dir.is_symlink()
             for _base, files in _walk_skill_tree(host_dir) for item in files]
 
 
