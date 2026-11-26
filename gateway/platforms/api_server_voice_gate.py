@@ -59,6 +59,18 @@ Env (all read per request; no restart needed to retune):
                                          "|"-separated phrase pools per register
   API_SERVER_VOICE_GATE_ALLOWED_DOMAINS  execute_services domain allowlist
   API_SERVER_VOICE_GATE_METRICS          JSONL path (~ expanded; empty disables the file)
+  API_SERVER_VOICE_GATE_STREAM           reflex token-streaming ("0" restores the
+                                         single-burst completion_to_sse dialect)
+
+GATE-STREAM (t_4d1b358e): the reflex pass runs against the provider with ``stream: true``
+and its content deltas ride straight through the gate onto the SSE wire — the first
+sentence reaches HA's TTS stage at *sentence end*, not generation end. Guard rails:
+a leading ``[`` (the F2 tool-marker risk) holds the turn back to the buffered burst so a
+fail-open never speaks a marker fragment; escalation keeps the stall queue semantics (the
+big-brain answer is one end-of-turn chunk that queues behind the side-channel stall);
+ledger counters are untouched; the shim's flush cadence + pacing floor live downstream
+and are unchanged. The turn ledger gains ``first_delta_ms`` (t0 -> first forwarded
+delta) and per-round ``reflex_ttft_rounds`` for waterfall attribution.
 """
 
 from __future__ import annotations
@@ -148,6 +160,9 @@ class GateConfig:
     allowed_domains: frozenset = field(default_factory=lambda: frozenset(
         {"light", "switch", "scene", "media_player", "lock", "cover", "fan", "vacuum", "climate"}))
     metrics_path: str = ""
+    # GATE-STREAM (t_4d1b358e): stream reflex deltas through the gate's SSE lane.
+    # Set API_SERVER_VOICE_GATE_STREAM=0 to restore the buffered completion_to_sse.
+    stream: bool = True
 
     def enabled(self) -> bool:
         return bool(self.marker)
@@ -211,6 +226,8 @@ def load_config() -> GateConfig:
         allowed_domains=allowed,
         metrics_path=os.environ.get(
             "API_SERVER_VOICE_GATE_METRICS", "~/.hermes/logs/voice_gate.jsonl").strip(),
+        stream=os.environ.get("API_SERVER_VOICE_GATE_STREAM", "1").strip().lower()
+        not in ("0", "false", "no", "off"),
     )
 
 
@@ -390,8 +407,74 @@ _ESCALATE_TOOL = {
 }
 
 
-async def _reflex_llm(cfg: GateConfig, messages: list[dict], tools: list[dict]) -> dict:
-    """One raw OpenAI chat-completions call on the provider catalog. Raises on any failure."""
+class _StreamAssembler:
+    """Fold incremental chat-completion SSE chunks into the non-streaming response shape.
+
+    GATE-STREAM: content deltas also fire ``on_content(piece)`` the moment they arrive
+    (the gate's SSE writer owns the forwarding policy; this class only assembles).
+    Tool-call deltas accumulate per ``index`` (arguments arrive token-sliced). The
+    usage chunk (``stream_options.include_usage``) has empty ``choices`` and lands last.
+    ``result()["choices"]`` is non-empty by contract only when at least one chunk
+    carried a choice — an aborted stream therefore fails ``_first_choice`` the same way
+    a malformed completion did (fail-open to the big brain).
+    """
+
+    def __init__(self, on_content=None):
+        self._on_content = on_content
+        self._started = time.monotonic()
+        self.parts: list[str] = []
+        self.tools: dict[int, dict] = {}
+        self.usage: Optional[dict] = None
+        self.finish: Optional[str] = None
+        self.ttft_ms = 0
+        self.saw_choice = False
+
+    def feed(self, d: dict) -> None:
+        if d.get("usage"):
+            self.usage = d["usage"]
+        for choice in d.get("choices") or []:
+            self.saw_choice = True
+            if choice.get("finish_reason"):
+                self.finish = choice["finish_reason"]
+            delta = choice.get("delta") or {}
+            piece = delta.get("content")
+            if piece:
+                if not self.ttft_ms:
+                    self.ttft_ms = int((time.monotonic() - self._started) * 1000)
+                self.parts.append(piece)
+                if self._on_content is not None:
+                    self._on_content(piece)
+            for tcd in delta.get("tool_calls") or []:
+                slot = self.tools.setdefault(
+                    int(tcd.get("index") or 0),
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tcd.get("id"):
+                    slot["id"] = tcd["id"]
+                fn = tcd.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+
+    def result(self) -> dict:
+        message: dict = {"role": "assistant", "content": "".join(self.parts)}
+        if self.tools:
+            message["tool_calls"] = [self.tools[i] for i in sorted(self.tools)]
+        choices = [{"index": 0, "message": message,
+                    "finish_reason": self.finish or "stop"}] if self.saw_choice else []
+        return {"choices": choices, "usage": self.usage or {}, "_ttft_ms": self.ttft_ms}
+
+
+async def _reflex_llm(cfg: GateConfig, messages: list[dict], tools: list[dict],
+                      on_content=None) -> dict:
+    """One raw OpenAI chat-completions call on the provider catalog. Raises on any failure.
+
+    ``on_content`` (GATE-STREAM) switches the call to ``stream: true`` and folds deltas
+    through :class:`_StreamAssembler`; the returned dict carries the same shape the
+    buffered call returned (``choices``/``usage``) plus ``_ttft_ms`` for attribution.
+    ``stream_options.include_usage`` is requested so the ledger keeps its usage numbers;
+    a server that rejects the field gets one retry without it.
+    """
     import aiohttp
     from hermes_cli.runtime_provider import resolve_runtime_provider
     runtime = resolve_runtime_provider(requested=cfg.provider, target_model=cfg.llm)
@@ -406,18 +489,57 @@ async def _reflex_llm(cfg: GateConfig, messages: list[dict], tools: list[dict]) 
         "tool_choice": "auto",
         "temperature": 0,
         "max_tokens": 200,
-        "stream": False,
+        "stream": bool(on_content),
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if on_content:
+        body["stream_options"] = {"include_usage": True}
+    headers = {"Authorization": f"Bearer {key}"}
+    timeout = aiohttp.ClientTimeout(total=cfg.timeout)
+
+    async def _consume_stream(resp) -> dict:
+        asm = _StreamAssembler(on_content)
+        async for raw in resp.content:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue  # SSE comments, keepalives, blank separators
+            payload = line[len("data:"):].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                asm.feed(json.loads(payload))
+            except Exception:
+                continue
+        return asm.result()
+
     async with aiohttp.ClientSession() as session:
+        if not on_content:
+            async with session.post(base + "/chat/completions", json=body,
+                                    headers=headers, timeout=timeout) as resp:
+                if resp.status != 200:
+                    text = (await resp.text())[:300]
+                    raise RuntimeError(f"reflex LLM HTTP {resp.status}: {text}")
+                return await resp.json()
         async with session.post(base + "/chat/completions", json=body,
-                                headers={"Authorization": f"Bearer {key}"},
-                                timeout=aiohttp.ClientTimeout(total=cfg.timeout)) as resp:
+                                headers=headers, timeout=timeout) as resp:
+            if resp.status == 400:
+                # Older servers 400 on unknown stream_options; retry once without it
+                # rather than lose the turn to a dialect mismatch.
+                text400 = (await resp.text())[:200]
+                logger.warning("[voice-gate] stream call 400 (%s) — retrying without stream_options",
+                               text400[:120])
+                body.pop("stream_options", None)
+            else:
+                if resp.status != 200:
+                    text = (await resp.text())[:300]
+                    raise RuntimeError(f"reflex LLM HTTP {resp.status}: {text}")
+                return await _consume_stream(resp)
+        async with session.post(base + "/chat/completions", json=body,
+                                headers=headers, timeout=timeout) as resp:
             if resp.status != 200:
                 text = (await resp.text())[:300]
                 raise RuntimeError(f"reflex LLM HTTP {resp.status}: {text}")
-            data = await resp.json()
-    return data
+            return await _consume_stream(resp)
 
 
 def _first_choice(data: dict) -> dict:
@@ -616,7 +738,7 @@ def stats_snapshot() -> dict:
 async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_message: str,
                       history: list, completion_id: str, model_name: str, created: int,
                       session_id: str, gateway_session_key: Optional[str],
-                      source: Optional[dict] = None) -> Any:
+                      source: Optional[dict] = None, on_delta=None) -> Any:
     """Run one reflex-first voice turn and produce the chat-completion response.
 
     ``run_kwargs`` is exactly what the ordinary non-stream lane would have passed to
@@ -624,6 +746,8 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
     ``source`` is the ``hermes_ha`` body object the HA-side fork stamps per run
     (``{"device_id": ...}`` — the satellite that heard the input), the second half of
     the STALL-LOCAL source context beside the system-prompt ``[ha-src ...]`` marker.
+    ``on_delta`` (GATE-STREAM) is a sync sink receiving spoken content pieces the
+    moment they exist; when absent the turn behaves exactly as the buffered lane did.
     """
     from aiohttp import web
     t0 = time.monotonic()
@@ -656,7 +780,8 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
     tools = [_EXECUTE_TOOL, _ESCALATE_TOOL]
 
     turn = {"ts": round(time.time(), 3), "route": "", "reflex_ms": 0, "total_ms": 0,
-            "reflex_ms_rounds": [], "tool_calls": [], "stall": "", "reason": "",
+            "reflex_ms_rounds": [], "reflex_ttft_rounds": [], "first_delta_ms": 0,
+            "tool_calls": [], "stall": "", "reason": "",
             "stall_target": "", "stall_voice": "", "stall_how": "", "stall_spoken": "",
             "session": str(session_id or ""), "user": user_text[:160],
             "_metrics_path": cfg.metrics_path}
@@ -669,6 +794,41 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
         logger.info("[voice-gate] %s in %dms (reflex %dms)%s", route, turn["total_ms"],
                     turn["reflex_ms"], f" reason={turn['reason']!r}" if turn["reason"] else "")
         return chat_response(completion_id, model_name, created, content, usage=usage, headers=headers)
+
+    def _make_forwarder():
+        """Per-round sync sink: forwards reflex deltas, deciding on the first non-blank
+        character whether this reply may stream at all (GATE-STREAM).
+
+        The F2 honesty guard is only trustworthy before a single character is spoken: a
+        reply whose first character is ``[`` is held back entirely (today's buffered
+        burst handles it), otherwise a ``[tool: ...]`` leakage would speak its own
+        marker fragment on the way to the fail-open escalation.
+        """
+        state = {"guard": "", "pending": []}  # "" undecided | "on" streaming | "off" hold
+
+        def forward(piece: str) -> None:
+            if on_delta is None:
+                return
+            if state["guard"] == "on":
+                on_delta(piece)
+                return
+            if state["guard"] == "off":
+                return
+            state["pending"].append(piece)
+            joined = "".join(state["pending"]).lstrip()
+            if not joined:
+                return
+            if joined.startswith("["):
+                state["guard"] = "off"
+                state["pending"] = []
+                return
+            state["guard"] = "on"
+            buf = "".join(state["pending"])
+            state["pending"] = []
+            if not turn["first_delta_ms"]:
+                turn["first_delta_ms"] = int((time.monotonic() - t0) * 1000)
+            on_delta(buf)
+        return forward
 
     def escalate_result(reason_note: str, *, failopen: bool = False):
         """Speak the stall on the waking device in the addressed agent's voice, then
@@ -708,6 +868,13 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
             if cfg.stall_mode == "inline" and (turn["stall"] or _DEFAULT_STALL):
                 content = f"{turn.get('stall_spoken') or turn['stall'] or _DEFAULT_STALL} {content}"
             turn["big_ms"] = int((time.monotonic() - t_big) * 1000)
+            if on_delta and content:
+                # GATE-STREAM: the escalation answer is one end-of-turn chunk — it can
+                # only exist once the big brain is done, and it queues (device media
+                # queue, same tts entity) behind the side-channel stall, never over it.
+                if not turn["first_delta_ms"]:
+                    turn["first_delta_ms"] = int((time.monotonic() - t0) * 1000)
+                on_delta(content)
             return finish(content, "failopen" if failopen else "escalate", usage)
         async def _big_with_floor():
             try:
@@ -721,8 +888,10 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
     try:
         for round_no in range(_REFLEX_MAX_ROUNDS):
             t_ref = time.monotonic()
-            data = await _reflex_llm(cfg, messages, tools)
+            data = await _reflex_llm(cfg, messages, tools,
+                                     on_content=_make_forwarder() if on_delta else None)
             turn["reflex_ms_rounds"].append(int((time.monotonic() - t_ref) * 1000))
+            turn["reflex_ttft_rounds"].append(int(data.get("_ttft_ms") or 0))
             msg = _first_choice(data)
             calls = msg.get("tool_calls") or []
             if not calls:

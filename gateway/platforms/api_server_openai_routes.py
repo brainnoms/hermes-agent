@@ -972,9 +972,18 @@ class OpenAICompatRoutesMixin:
         _vg_cfg = _voice_gate.load_config()
         if _vg_cfg.enabled() and model_name == _vg_cfg.marker:
             # WF-B1c: stream-parsing voice clients (HA extended_openai_conversation
-            # hardcodes stream=true) get the same reflex-first turn; the finished
-            # completion goes out as one SSE burst so the gate is not bypassed by
-            # the wire format alone.
+            # hardcodes stream=true) get the same reflex-first turn. GATE-STREAM
+            # (t_4d1b358e): streaming marker turns now emit reflex deltas as they
+            # arrive — sentence one reaches HA's TTS stage at sentence end, not
+            # generation end. API_SERVER_VOICE_GATE_STREAM=0 restores the
+            # completion_to_sse single-burst dialect.
+            if stream and _vg_cfg.stream:
+                return await self._write_sse_voice_gate(
+                    request, _vg_cfg, run_kwargs=run_kwargs, user_message=user_message,
+                    history=history, completion_id=completion_id, model_name=model_name,
+                    created=created, session_id=session_id,
+                    gateway_session_key=gateway_session_key,
+                    source=body.get("hermes_ha") if isinstance(body.get("hermes_ha"), dict) else None)
             _vg_resp = await _voice_gate.handle_turn(
                 self, _vg_cfg, run_kwargs=run_kwargs, user_message=user_message,
                 history=history, completion_id=completion_id, model_name=model_name,
@@ -1266,6 +1275,82 @@ class OpenAICompatRoutesMixin:
             # Agent crashed mid-stream: an error chunk beats a TransferEncodingError.
             import traceback as _tb
             logger.error("Agent crashed mid-stream for %s: %s", completion_id, _tb.format_exc()[:300])
+            with suppress(Exception):
+                await response.write(_sse_frame(_chunk({}, "error")))
+                await response.write(b"data: [DONE]\n\n")
+        return response
+
+    async def _write_sse_voice_gate(
+        self, request: web.Request, cfg, *, run_kwargs: dict, user_message: str,
+        history: list, completion_id: str, model_name: str, created: int,
+        session_id: str | None = None, gateway_session_key: str | None = None,
+        source: Optional[dict] = None) -> web.StreamResponse:
+        """GATE-STREAM (t_4d1b358e): incremental SSE for the reflex voice lane.
+
+        Runs the gate's ``handle_turn`` as a task and forwards its content deltas the
+        moment they exist, so HA's TTS stage receives sentence one at sentence end, not
+        at generation end. Dialect stays strict-OpenAI (role chunk, content chunks,
+        finish+usage chunk, ``[DONE]``) with the same SSE keepalive cadence the ordinary
+        lane uses — a long escalation keeps the socket warm while the stall plays and
+        the big brain works. A reply the gate held back (tool-marker guard, fail-open
+        fallback) is written once as a final chunk, byte-identical in shape to the old
+        single-burst ``completion_to_sse``.
+        """
+        from gateway.platforms.api_server import (
+            CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS, _sse_frame)
+        from gateway.platforms import api_server_voice_gate as _vg
+        response = await self._prepare_sse_response(request, session_id, gateway_session_key)
+        queue: asyncio.Queue = asyncio.Queue()
+        turn_task = asyncio.create_task(_vg.handle_turn(
+            self, cfg, run_kwargs=run_kwargs, user_message=user_message, history=history,
+            completion_id=completion_id, model_name=model_name, created=created,
+            session_id=session_id, gateway_session_key=gateway_session_key,
+            source=source, on_delta=queue.put_nowait))
+
+        def _chunk(delta: dict, finish_reason=None, **extra) -> dict:
+            return {"id": completion_id, "object": "chat.completion.chunk", "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+                    **extra}
+
+        content_sent = False
+        try:
+            await response.write(_sse_frame(_chunk({"role": "assistant", "content": ""})))
+            while True:
+                if not queue.empty():
+                    piece = queue.get_nowait()
+                elif turn_task.done():
+                    break
+                else:
+                    try:
+                        piece = await asyncio.wait_for(queue.get(),
+                                                       timeout=CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS)
+                    except TimeoutError:
+                        if turn_task.done():
+                            continue
+                        await response.write(b": keepalive\n\n")
+                        continue
+                if piece:
+                    content_sent = True
+                    await response.write(_sse_frame(_chunk({"content": piece})))
+            gate_resp = await turn_task
+            payload = json.loads(gate_resp.text)
+            if not content_sent:
+                fallback = ((payload.get("choices") or [{}])[0]
+                            .get("message", {}).get("content") or "")
+                if fallback:
+                    await response.write(_sse_frame(_chunk({"content": fallback})))
+            await response.write(_sse_frame(
+                _chunk({}, "stop", usage=payload.get("usage") or {})))
+            await response.write(b"data: [DONE]\n\n")
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            turn_task.cancel()  # same abort contract as the ordinary SSE lane
+            logger.info("SSE client disconnected; voice-gate turn %s cancelled", completion_id)
+        except Exception:
+            # Headers are already committed; an error chunk + DONE beats a torn stream.
+            import traceback as _tb
+            logger.error("voice-gate stream failed for %s: %s", completion_id,
+                         _tb.format_exc()[:300])
             with suppress(Exception):
                 await response.write(_sse_frame(_chunk({}, "error")))
                 await response.write(b"data: [DONE]\n\n")

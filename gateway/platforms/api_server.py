@@ -8,6 +8,7 @@ OpenAI-compatible frontend connects at http://localhost:8642/v1 with API_SERVER_
 
 import asyncio
 import errno
+import socket
 import hashlib
 import itertools
 import json
@@ -169,7 +170,23 @@ def _hermes_version() -> str:
 # Default settings
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8642
-_BIND_ATTEMPTS = 5  # EADDRINUSE retries while a restart's predecessor releases the port (#91547)
+# EADDRINUSE retries while a restart's predecessor drains and releases the port (#91547;
+# window widened in t_4d1b358e after a launchd restart raced a ~70 s graceful drain, the
+# old 5-attempt/~2 s window expired, and api_server parked fatal on a perfectly healthy
+# house). While the port still ACCEPTS, the predecessor is alive and worth waiting for;
+# once it refuses, waiting more cannot help and a remaining conflict is a config error.
+_BIND_ATTEMPTS = 30
+_BIND_RETRY_SLEEP_CAP_S = 2.0
+
+
+def _port_accepting(host: str | None, port: int, timeout: float = 0.5) -> bool:
+    """True when something still ACCEPTs connections on host:port (a draining predecessor)."""
+    probe_host = "127.0.0.1" if host in (None, "", "0.0.0.0", "::") else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def listen_address(extra: dict[str, Any]) -> tuple[str, int]:
@@ -3994,10 +4011,17 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                     except OSError as exc:
                         if exc.errno != errno.EADDRINUSE or attempt == _BIND_ATTEMPTS - 1:
                             raise
+                        if not await asyncio.to_thread(_port_accepting, self._host, self._port):
+                            # The predecessor released the port (or never held it): anything
+                            # still refusing the bind is a real conflict, park now.
+                            raise
+                        logger.warning(
+                            "[%s] %s:%d still held by a draining predecessor; bind attempt %d/%d",
+                            self.name, self._host, self._port, attempt + 1, _BIND_ATTEMPTS)
                         await self._runner.cleanup()
                         self._runner = web.AppRunner(self._app)
                         await self._runner.setup()
-                        await asyncio.sleep(0.2 * (attempt + 1))
+                        await asyncio.sleep(min(0.5 * (attempt + 1), _BIND_RETRY_SLEEP_CAP_S))
             except OSError as exc:
                 await self._runner.cleanup()
                 self._runner = None
