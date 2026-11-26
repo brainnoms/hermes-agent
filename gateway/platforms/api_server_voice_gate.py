@@ -27,6 +27,19 @@ Fail-open law: an unreachable reflex, a malformed reply, or an out-of-envelope t
 escalates (the big brain is the fallback, never silence). A failed big-brain run keeps the
 502 semantics of the ordinary lane.
 
+STALL-LOCAL (t_1c0ddbca): the side-channel stall obeys household law — it plays on the
+device whose mic heard the input, in the voice of the agent the wake word addressed.
+Source context arrives with the turn two ways: the HA-side fork stamps ``hermes_ha
+= {"device_id": ...}`` into the request body (satellite device, every satellite), and
+the crown's VACA satellite injects ``[ha-src satellite=... agent=...]`` into the system
+prompt via ``conversation_extra_system_prompt`` (the agent identity lives in the
+pipeline choice, which only the satellite layer knows). Resolution order for the stall
+target: satellite marker map -> device-id map -> env default (env never overrides a
+known source). Voice: marker agent -> voice map -> omit (shim default = device agent's
+default voice). Long escalations keep the floor: the filler re-stalls on a refresh
+interval while the big brain is pending, drawn from progressive registers
+(initial ack -> progress -> apologetic-long) and never the same text twice in a row.
+
 Env (all read per request; no restart needed to retune):
   API_SERVER_VOICE_GATE_MODEL            marker model name ("" disables the gate)
   API_SERVER_VOICE_GATE_PROVIDER         provider-catalog name for the reflex LLM
@@ -35,7 +48,15 @@ Env (all read per request; no restart needed to retune):
   API_SERVER_VOICE_GATE_HA_URL / _TOKEN  HA REST base + bearer (default HASS_URL/HASS_TOKEN)
   API_SERVER_VOICE_GATE_STALL_MODE       side | inline | off   (default side)
   API_SERVER_VOICE_GATE_STALL_ENTITY     tts entity for the stall (required for side)
-  API_SERVER_VOICE_GATE_STALL_TARGET     media_player to speak the stall on (required for side)
+  API_SERVER_VOICE_GATE_STALL_TARGET     fallback media_player (used only when no source)
+  API_SERVER_VOICE_GATE_STALL_SATELLITES "satellite_entity:media_player[,...]" marker map
+  API_SERVER_VOICE_GATE_STALL_DEVICES    "ha_device_id:media_player[,...]" fallback map
+  API_SERVER_VOICE_GATE_STALL_AGENT_VOICES "agent:voice[,...]" (marker agent -> tts voice)
+  API_SERVER_VOICE_GATE_STALL_REFRESH_SECONDS   re-stall interval while big brain pending
+                                                (default 10.0; 0 disables refresh)
+  API_SERVER_VOICE_GATE_STALL_REFRESH_REPEATS   max refresh stalls (default 2)
+  API_SERVER_VOICE_GATE_STALL_POOL_INITIAL / _PROGRESS / _LONG
+                                         "|"-separated phrase pools per register
   API_SERVER_VOICE_GATE_ALLOWED_DOMAINS  execute_services domain allowlist
   API_SERVER_VOICE_GATE_METRICS          JSONL path (~ expanded; empty disables the file)
 """
@@ -67,6 +88,37 @@ _REFLEX_HISTORY_TAIL = 6
 _REFLEX_HISTORY_CAP = 400
 _DEFAULT_STALL = "Let me check that for you."
 
+# STALL-LOCAL phrase registers (owner feel-spec 2026-11-25): first filler acknowledges,
+# refreshes report progress, later refreshes apologize for the wait — different registers,
+# never the same text two stalls in a row (see _next_stall).
+_STALL_POOLS_DEFAULT = {
+    "initial": ["Let me check that for you.", "One moment — looking into it.",
+                "Give me a second on that.", "On it, checking now."],
+    "progress": ["Still checking.", "Just a moment longer.", "Working on it."],
+    "long": ["Sorry this is taking a bit longer than expected.",
+             "Still on it — thanks for your patience.",
+             "This one is taking a while, but I have not lost it."],
+}
+_STALL_ROT: dict[str, int] = {"initial": 0, "progress": 0, "long": 0}
+_STALL_LAST: str = ""
+
+# Household defaults for the source maps; env vars below override wholesale.
+_STALL_SATELLITES_DEFAULT = {
+    "assist_satellite.vaca_crown": "media_player.vaca_crown_media_player",
+    "assist_satellite.living_room_dot_assist_satellite": "media_player.living_room_dot_speaker",
+}
+_STALL_DEVICES_DEFAULT = {
+    # Device registry ids: "VACA crown" and "Echo Dot 9C2037" (assist_satellite and
+    # media_player share a device on both satellites).
+    "f3a65d87042c088021c3b5a0d272a767": "media_player.vaca_crown_media_player",
+    "0f5968d15fa2e0bbb9b730234f6a6cf6": "media_player.living_room_dot_speaker",
+}
+_STALL_AGENT_VOICES_DEFAULT = {"donna": "donna", "orbit": "jarvis"}
+
+# [ha-src satellite=... agent=...] — injected per run by the crown satellite (VACA)
+# through conversation_extra_system_prompt; rendered into the system turn by the fork.
+_HA_SRC_RE = re.compile(r"\[\s*ha-src\b([^\]]*)\]", re.IGNORECASE)
+
 _STATS: dict[str, int] = {
     "turns": 0, "direct": 0, "tool": 0, "escalate": 0, "failopen": 0,
     "tool_calls_execute_services": 0, "tool_calls_escalate": 0,
@@ -87,12 +139,38 @@ class GateConfig:
     stall_mode: str = "side"
     stall_entity: str = ""
     stall_target: str = ""
+    stall_satellites: dict = field(default_factory=lambda: dict(_STALL_SATELLITES_DEFAULT))
+    stall_devices: dict = field(default_factory=lambda: dict(_STALL_DEVICES_DEFAULT))
+    stall_agent_voices: dict = field(default_factory=lambda: dict(_STALL_AGENT_VOICES_DEFAULT))
+    stall_refresh_seconds: float = 10.0
+    stall_refresh_repeats: int = 2
+    stall_pools: dict = field(default_factory=lambda: {k: list(v) for k, v in _STALL_POOLS_DEFAULT.items()})
     allowed_domains: frozenset = field(default_factory=lambda: frozenset(
         {"light", "switch", "scene", "media_player", "lock", "cover", "fan", "vacuum", "climate"}))
     metrics_path: str = ""
 
     def enabled(self) -> bool:
         return bool(self.marker)
+
+
+def _env_map(name: str, default: dict) -> dict:
+    """Parse a ``a:b,c:d`` env map; unset env keeps household defaults."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return dict(default)
+    out = {}
+    for pair in raw.split(","):
+        key, sep, val = pair.partition(":")
+        if sep and key.strip() and val.strip():
+            out[key.strip()] = val.strip()
+    return out
+
+
+def _env_pool(name: str, default: list) -> list:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return list(default)
+    return [p.strip() for p in raw.split("|") if p.strip()]
 
 
 def load_config() -> GateConfig:
@@ -102,6 +180,14 @@ def load_config() -> GateConfig:
         timeout = float(os.environ.get("API_SERVER_VOICE_GATE_TIMEOUT", "7.0"))
     except ValueError:
         timeout = 7.0
+    try:
+        refresh_seconds = float(os.environ.get("API_SERVER_VOICE_GATE_STALL_REFRESH_SECONDS", "10.0"))
+    except ValueError:
+        refresh_seconds = 10.0
+    try:
+        refresh_repeats = int(os.environ.get("API_SERVER_VOICE_GATE_STALL_REFRESH_REPEATS", "2"))
+    except ValueError:
+        refresh_repeats = 2
     return GateConfig(
         marker=os.environ.get("API_SERVER_VOICE_GATE_MODEL", _MARKER_DEFAULT).strip(),
         provider=os.environ.get("API_SERVER_VOICE_GATE_PROVIDER", "cerebro").strip() or "cerebro",
@@ -112,6 +198,16 @@ def load_config() -> GateConfig:
         stall_mode=(os.environ.get("API_SERVER_VOICE_GATE_STALL_MODE", "side").strip().lower() or "side"),
         stall_entity=os.environ.get("API_SERVER_VOICE_GATE_STALL_ENTITY", "").strip(),
         stall_target=os.environ.get("API_SERVER_VOICE_GATE_STALL_TARGET", "").strip(),
+        stall_satellites=_env_map("API_SERVER_VOICE_GATE_STALL_SATELLITES", _STALL_SATELLITES_DEFAULT),
+        stall_devices=_env_map("API_SERVER_VOICE_GATE_STALL_DEVICES", _STALL_DEVICES_DEFAULT),
+        stall_agent_voices=_env_map("API_SERVER_VOICE_GATE_STALL_AGENT_VOICES", _STALL_AGENT_VOICES_DEFAULT),
+        stall_refresh_seconds=max(0.0, refresh_seconds),
+        stall_refresh_repeats=max(0, refresh_repeats),
+        stall_pools={
+            "initial": _env_pool("API_SERVER_VOICE_GATE_STALL_POOL_INITIAL", _STALL_POOLS_DEFAULT["initial"]),
+            "progress": _env_pool("API_SERVER_VOICE_GATE_STALL_POOL_PROGRESS", _STALL_POOLS_DEFAULT["progress"]),
+            "long": _env_pool("API_SERVER_VOICE_GATE_STALL_POOL_LONG", _STALL_POOLS_DEFAULT["long"]),
+        },
         allowed_domains=allowed,
         metrics_path=os.environ.get(
             "API_SERVER_VOICE_GATE_METRICS", "~/.hermes/logs/voice_gate.jsonl").strip(),
@@ -366,20 +462,90 @@ async def _ha_call_service(cfg: GateConfig, domain: str, service: str, data: dic
 
 # -- Stall side channel -----------------------------------------------------------------------
 
-def _speak_stall(cfg: GateConfig, text: str) -> None:
-    """Fire-and-forget tts.speak to the stall target (same TTS entity as the pipeline answer).
-    Returns once scheduled; errors land in stats + log, never in the turn."""
-    if cfg.stall_mode != "side" or not cfg.stall_entity or not cfg.stall_target:
+def _parse_ha_src(prompt: str) -> dict:
+    """Pull the ``[ha-src satellite=... agent=...]`` marker out of the system prompt."""
+    m = _HA_SRC_RE.search(prompt or "")
+    if not m:
+        return {}
+    out: dict[str, str] = {}
+    for tok in m.group(1).split():
+        key, sep, val = tok.partition("=")
+        if sep and key.strip() and val.strip():
+            out[key.strip().lower()] = val.strip()
+    return out
+
+
+def strip_ha_src(prompt: str) -> str:
+    """Remove the marker so it never reaches a brain's persona or history."""
+    return _HA_SRC_RE.sub("", prompt or "").strip()
+
+
+def _stall_source(cfg: GateConfig, ha_src: dict, marker: dict) -> tuple[str, str, str]:
+    """Resolve (target, voice, how) for this turn's stall.
+
+    Target law: a known source always wins; the env target is the fallback, never an
+    override. Voice law: the addressed agent's voice; omitted = the device agent's
+    default voice (what the pipeline answer itself uses).
+    """
+    sat = marker.get("satellite", "")
+    target = cfg.stall_satellites.get(sat, "")
+    how = f"satellite:{sat}" if target else ""
+    dev = str(ha_src.get("device_id") or "")
+    if not target and dev:
+        target = cfg.stall_devices.get(dev, "")
+        how = f"device:{dev}" if target else ""
+    if not target:
+        target, how = cfg.stall_target, "env-default"
+    voice = cfg.stall_agent_voices.get(marker.get("agent", "\x00none\x00"), "")
+    return target, voice, how
+
+
+def _next_stall(cfg: GateConfig, register: str, authored: str = "") -> str:
+    """Pick the next stall line from a register, never repeating the previous stall.
+
+    The initial register prefers the reflex's authored line (it matches the request)
+    unless that is exactly what was last spoken — variety is the owner's feel-spec.
+    """
+    global _STALL_LAST
+    pool = cfg.stall_pools.get(register) or _STALL_POOLS_DEFAULT[register]
+    text = ""
+    if register == "initial" and authored and authored.strip() != _STALL_LAST:
+        text = authored.strip()
+    else:
+        for _ in range(len(pool)):
+            cand = pool[_STALL_ROT.get(register, 0) % len(pool)]
+            _STALL_ROT[register] = _STALL_ROT.get(register, 0) + 1
+            if cand != _STALL_LAST or len(pool) == 1:
+                text = cand
+                break
+        text = text or pool[0]
+    _STALL_LAST = text
+    return text
+
+
+def _speak_stall(cfg: GateConfig, text: str, target: str, voice: str) -> None:
+    """Fire-and-forget tts.speak on the resolved target (same TTS entity as the answer).
+
+    ``voice`` rides the wyoming SynthesizeVoice field — HA passes it through to the
+    shim, which honors it verbatim (clone names route Base+ref_audio, presets route
+    CustomVoice). Returns once scheduled; errors land in stats + log, never in the turn.
+    """
+    if cfg.stall_mode != "side" or not cfg.stall_entity or not target:
         return
     async def _run():
         import aiohttp
+        payload = {"entity_id": cfg.stall_entity,
+                   "media_player_entity_id": target,
+                   "message": text}
+        if voice:
+            # wyoming declares ATTR_VOICE in supported_options — the tts.speak REST
+            # schema rejects a top-level voice field with 400; options{} is the seam.
+            payload["options"] = {"voice": voice}
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                         cfg.ha_url.rstrip("/") + "/api/services/tts/speak",
-                        json={"entity_id": cfg.stall_entity,
-                              "media_player_entity_id": cfg.stall_target,
-                              "message": text},
+                        json=payload,
                         headers={"Authorization": f"Bearer {cfg.ha_token}"},
                         timeout=aiohttp.ClientTimeout(total=5.0),
                         ssl=False) as resp:
@@ -394,6 +560,20 @@ def _speak_stall(cfg: GateConfig, text: str) -> None:
     task = asyncio.create_task(_run())
     _STALL_TASKS.add(task)
     task.add_done_callback(_STALL_TASKS.discard)
+
+
+def _start_stall_refresher(cfg: GateConfig, target: str, voice: str) -> asyncio.Task:
+    """Keep the floor while the big brain works: re-stall on an interval, progressing
+    through the registers (progress -> apologetic-long). Cancel when the turn finishes."""
+    async def _loop():
+        try:
+            for i in range(1, cfg.stall_refresh_repeats + 1):
+                await asyncio.sleep(cfg.stall_refresh_seconds)
+                _speak_stall(cfg, _next_stall(cfg, "progress" if i == 1 else "long"),
+                             target, voice)
+        except asyncio.CancelledError:
+            pass
+    return asyncio.create_task(_loop())
 
 
 # -- Metrics ------------------------------------------------------------------------------------
@@ -435,15 +615,30 @@ def stats_snapshot() -> dict:
 
 async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_message: str,
                       history: list, completion_id: str, model_name: str, created: int,
-                      session_id: str, gateway_session_key: Optional[str]) -> Any:
+                      session_id: str, gateway_session_key: Optional[str],
+                      source: Optional[dict] = None) -> Any:
     """Run one reflex-first voice turn and produce the chat-completion response.
 
     ``run_kwargs`` is exactly what the ordinary non-stream lane would have passed to
     ``_run_agent``; the escalate branch consumes it (minus any marker-model override).
+    ``source`` is the ``hermes_ha`` body object the HA-side fork stamps per run
+    (``{"device_id": ...}`` — the satellite that heard the input), the second half of
+    the STALL-LOCAL source context beside the system-prompt ``[ha-src ...]`` marker.
     """
     from aiohttp import web
     t0 = time.monotonic()
     user_text = user_message if isinstance(user_message, str) else str(user_message)
+
+    # STALL-LOCAL source context: marker (which agent was addressed) from the system
+    # prompt, device (which mic heard) from the body. Strip the marker before any brain
+    # sees the prompt — it is plumbing, not persona.
+    prompt = str(run_kwargs.get("ephemeral_system_prompt") or "")
+    marker = _parse_ha_src(prompt)
+    cleaned = strip_ha_src(prompt)
+    if cleaned != prompt:
+        run_kwargs = dict(run_kwargs)
+        run_kwargs["ephemeral_system_prompt"] = cleaned
+    ha_src: dict = source if isinstance(source, dict) else {}
 
     headers = {"X-Hermes-Voice-Gate": "1"}
     if session_id:
@@ -462,6 +657,7 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
 
     turn = {"ts": round(time.time(), 3), "route": "", "reflex_ms": 0, "total_ms": 0,
             "reflex_ms_rounds": [], "tool_calls": [], "stall": "", "reason": "",
+            "stall_target": "", "stall_voice": "", "stall_how": "", "stall_spoken": "",
             "session": str(session_id or ""), "user": user_text[:160],
             "_metrics_path": cfg.metrics_path}
 
@@ -475,10 +671,21 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
         return chat_response(completion_id, model_name, created, content, usage=usage, headers=headers)
 
     def escalate_result(reason_note: str, *, failopen: bool = False):
-        """Speak the authored stall, then let the big brain answer as this turn's completion."""
+        """Speak the stall on the waking device in the addressed agent's voice, then
+        let the big brain answer as this turn's completion."""
         _STATS["tool_calls_escalate"] += 1
         turn["reason"] = reason_note or ""
-        _speak_stall(cfg, turn["stall"] or _DEFAULT_STALL)
+        # STALL-LOCAL: source-device + session-voice routing (law: never the env pin
+        # over a known source; voice = the agent the wake word addressed).
+        target, voice, how = _stall_source(cfg, ha_src, marker)
+        turn["stall_target"], turn["stall_voice"], turn["stall_how"] = target, voice, how
+        refresher = None
+        if cfg.stall_mode == "side":
+            stall_text = _next_stall(cfg, "initial", turn["stall"])
+            turn["stall_spoken"] = stall_text
+            _speak_stall(cfg, stall_text, target, voice)
+            if target and cfg.stall_refresh_seconds > 0 and cfg.stall_refresh_repeats > 0:
+                refresher = _start_stall_refresher(cfg, target, voice)
         if cfg.stall_mode == "inline":
             run_kwargs_inline = dict(run_kwargs)
             run_kwargs_inline.pop("requested_model", None)
@@ -499,10 +706,16 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
             if not content:
                 return finish("Sorry, I lost that one.", "failopen" if failopen else "escalate")
             if cfg.stall_mode == "inline" and (turn["stall"] or _DEFAULT_STALL):
-                content = f"{turn['stall'] or _DEFAULT_STALL} {content}"
+                content = f"{turn.get('stall_spoken') or turn['stall'] or _DEFAULT_STALL} {content}"
             turn["big_ms"] = int((time.monotonic() - t_big) * 1000)
             return finish(content, "failopen" if failopen else "escalate", usage)
-        return _big()
+        async def _big_with_floor():
+            try:
+                return await _big()
+            finally:
+                if refresher is not None:
+                    refresher.cancel()  # answer owns the channel now; filler retires
+        return _big_with_floor()
 
     # -- reflex rounds ---------------------------------------------------------------
     try:

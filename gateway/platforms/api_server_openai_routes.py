@@ -978,7 +978,8 @@ class OpenAICompatRoutesMixin:
             _vg_resp = await _voice_gate.handle_turn(
                 self, _vg_cfg, run_kwargs=run_kwargs, user_message=user_message,
                 history=history, completion_id=completion_id, model_name=model_name,
-                created=created, session_id=session_id, gateway_session_key=gateway_session_key)
+                created=created, session_id=session_id, gateway_session_key=gateway_session_key,
+                source=body.get("hermes_ha") if isinstance(body.get("hermes_ha"), dict) else None)
             if stream:
                 return _voice_gate.completion_to_sse(_vg_resp)
             return _vg_resp
