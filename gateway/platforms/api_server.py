@@ -173,10 +173,17 @@ DEFAULT_PORT = 8642
 # EADDRINUSE retries while a restart's predecessor drains and releases the port (#91547;
 # window widened in t_4d1b358e after a launchd restart raced a ~70 s graceful drain, the
 # old 5-attempt/~2 s window expired, and api_server parked fatal on a perfectly healthy
-# house). While the port still ACCEPTS, the predecessor is alive and worth waiting for;
-# once it refuses, waiting more cannot help and a remaining conflict is a config error.
-_BIND_ATTEMPTS = 30
+# house). While the port still ACCEPTS, the predecessor is alive and worth waiting for.
+# A REFUSED bind is retried too (t_33f99ff1): the macOS wildcard bind stays refused while a
+# SIGKILLed/drained predecessor's server-side TIME_WAIT lingers (2*MSL = 30 s at the default
+# MSL of 15 s, and start_tcp_site's SO_REUSEADDR retry does not cover a wildcard host), so
+# parking on the FIRST EADDRINUSE is exactly what kept killing gateway restarts in the
+# restart-race loop. Refusals retry once per second until the budget expires; a real port
+# conflict still parks at the deadline (fatal, non-retryable) so the reconnect watcher
+# never feeds on it forever (#52132).
+_BIND_RETRY_BUDGET_S = 90.0
 _BIND_RETRY_SLEEP_CAP_S = 2.0
+_BIND_REFUSED_RETRY_SLEEP_S = 1.0
 
 
 def _port_accepting(host: str | None, port: int, timeout: float = 0.5) -> bool:
@@ -4004,24 +4011,37 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             try:
                 # aiohttp registers a site with its runner before binding, so a failed start leaves the
                 # site registered: rebuild the runner per attempt rather than reach into its internals.
-                for attempt in range(_BIND_ATTEMPTS):
+                _retry_deadline = time.monotonic() + _BIND_RETRY_BUDGET_S
+                attempt = 0
+                while True:
+                    attempt += 1
                     try:
                         self._site = await start_tcp_site(self._runner, self._host, self._port, log_tag=self.name)
                         break
                     except OSError as exc:
-                        if exc.errno != errno.EADDRINUSE or attempt == _BIND_ATTEMPTS - 1:
+                        _budget_left = _retry_deadline - time.monotonic()
+                        if exc.errno != errno.EADDRINUSE or _budget_left <= 0:
                             raise
-                        if not await asyncio.to_thread(_port_accepting, self._host, self._port):
-                            # The predecessor released the port (or never held it): anything
-                            # still refusing the bind is a real conflict, park now.
-                            raise
-                        logger.warning(
-                            "[%s] %s:%d still held by a draining predecessor; bind attempt %d/%d",
-                            self.name, self._host, self._port, attempt + 1, _BIND_ATTEMPTS)
+                        if await asyncio.to_thread(_port_accepting, self._host, self._port):
+                            sleep_s = min(0.5 * attempt, _BIND_RETRY_SLEEP_CAP_S)
+                            logger.warning(
+                                "[%s] %s:%d still held by a draining predecessor; bind attempt %d, "
+                                "retrying in %.1fs (%.0fs of budget left)",
+                                self.name, self._host, self._port, attempt, sleep_s, _budget_left)
+                        else:
+                            # Nobody listens yet the bind is refused: most likely the released
+                            # predecessor's TIME_WAIT. Ride it out at one attempt per second
+                            # (t_33f99ff1) instead of parking on the first EADDRINUSE.
+                            sleep_s = _BIND_REFUSED_RETRY_SLEEP_S
+                            logger.warning(
+                                "[%s] %s:%d refuses the bind with no live listener (a released "
+                                "predecessor's TIME_WAIT lingers?); bind attempt %d, retrying in "
+                                "%.0fs (%.0fs of budget left)",
+                                self.name, self._host, self._port, attempt, sleep_s, _budget_left)
                         await self._runner.cleanup()
                         self._runner = web.AppRunner(self._app)
                         await self._runner.setup()
-                        await asyncio.sleep(min(0.5 * (attempt + 1), _BIND_RETRY_SLEEP_CAP_S))
+                        await asyncio.sleep(sleep_s)
             except OSError as exc:
                 await self._runner.cleanup()
                 self._runner = None
