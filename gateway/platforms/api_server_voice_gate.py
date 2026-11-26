@@ -498,8 +498,18 @@ async def _reflex_llm(cfg: GateConfig, messages: list[dict], tools: list[dict],
     timeout = aiohttp.ClientTimeout(total=cfg.timeout)
 
     async def _consume_stream(resp) -> dict:
+        # GATE-STREAM: oMLX does not close an include_usage stream until ~10 s after the
+        # final token (usage never arrives). finish_reason marks the content complete —
+        # give a late usage chunk a 250 ms grace, then close. Deltas already streamed
+        # through on_content; this only governs when the gate may emit its own tail.
         asm = _StreamAssembler(on_content)
-        async for raw in resp.content:
+        ait = resp.content.__aiter__()
+        while True:
+            try:
+                raw = await asyncio.wait_for(ait.__anext__(),
+                                             timeout=0.25 if asm.finish else None)
+            except (asyncio.TimeoutError, StopAsyncIteration):
+                break
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
                 continue  # SSE comments, keepalives, blank separators
