@@ -81,3 +81,66 @@ async def test_a_yielding_managed_worker_lets_the_drain_finish_early(tmp_path, m
     finally:
         await asyncio.to_thread(child.wait, 10)
         await asyncio.to_thread(worker.close)
+
+
+@pytest.mark.asyncio
+async def test_after_turn_wait_sends_cooperative_stop_at_wait_start(monkeypatch):
+    """t_b9436ad2: the DEFERRING wait (#77184) yields managed workers too, at its start.
+
+    A held/polling managed worker was holding the whole after-turn wait for its full cap — the
+    drain-start Stop (above) only flew once that cap expired. The wait now sends the same
+    idempotent cooperative Stop before its loop; the count drops and it returns clean."""
+    runner, _adapter = make_restart_runner()
+    runner._restart_requested = True
+    yielded = {"done": False}
+    order = []
+
+    def fake_stop(r, reason=None):
+        order.append(reason)
+        yielded["done"] = True
+        return 1
+
+    # The wait lives in gateway.restart_when_idle since the serve-until-idle refactor; the
+    # cooperative Stop is imported from its canonical home (gateway.run_runtime) at call time,
+    # so that is the attribute the fake must replace.
+    monkeypatch.setattr("gateway.run_runtime.stop_managed_turns", fake_stop)
+    monkeypatch.setattr("gateway.session_runtime_workers.uncounted_runtime_work",
+                        lambda runner: 0 if yielded["done"] else 1)
+    monkeypatch.setattr(runner, "_scale_to_zero_status", lambda *a, **k: None)
+
+    assert await GatewayRunner._await_active_work_before_restart(runner) is True
+    # Exactly one cooperative Stop, carrying the restart cause, and it flew before the loop polled.
+    assert order == [runner._shutdown_interrupt_reason()]
+
+
+@pytest.mark.asyncio
+async def test_yielding_managed_worker_does_not_pin_the_after_turn_wait(tmp_path, monkeypatch):
+    """Real child on the real control pipe: the Stop sent at WAIT start reaches it, the count
+    drops, and the wait returns in seconds — not at the 30 s cap it used to sit out."""
+    from gateway.session_managed_worker import ManagedWorker
+
+    seen = tmp_path / "controls"
+    child = subprocess.Popen(  # noqa: ASYNC220 - Popen returns immediately; the wait drives the child
+        [sys.executable, "-c",
+         'import sys; open(sys.argv[1], "wb").write(sys.stdin.buffer.readline()); sys.exit(0)',
+         str(seen)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    worker = ManagedWorker(child)
+    worker.writer.start()
+    runner, _adapter = make_restart_runner()
+    runner._restart_requested = True
+    runner._restart_after_turn_timeout = 30.0
+    runner.session_authority = SimpleNamespace(sessions={}, _managed_workers={"s": worker})
+    monkeypatch.setattr("gateway.session_runtime_workers.uncounted_runtime_work",
+                        lambda runner: 1 if child.poll() is None else 0)
+    monkeypatch.setattr(runner, "_scale_to_zero_status", lambda *a, **k: None)
+    try:
+        started = time.monotonic()
+        drained = await GatewayRunner._await_active_work_before_restart(runner)
+        waited = time.monotonic() - started
+        assert drained is True
+        assert waited < 10.0, f"held-managed-turn regression: wait pinned {waited:.1f}s of 30s cap"
+        assert seen.read_bytes() == b'{"type":"stop"}\n'
+    finally:
+        await asyncio.to_thread(child.wait, 10)
+        await asyncio.to_thread(worker.close)

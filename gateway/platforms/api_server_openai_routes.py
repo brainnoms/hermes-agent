@@ -1230,7 +1230,14 @@ class OpenAICompatRoutesMixin:
                 usage = agent_usage or usage
             except Exception as exc:
                 agent_error = exc
-                logger.error("Agent task %s failed during SSE streaming: %s", completion_id, exc)
+                # A store refusal (RuntimeStoreError: queue_full behind a paused FIFO, admission
+                # conflict, runtime draining) is a routine admission verdict a retrying client
+                # will ride out — not an agent crash. Keep ERROR for everything else. (t_789f27ba)
+                from hermes_state_runtime import RuntimeStoreError
+                if isinstance(exc, RuntimeStoreError):
+                    logger.warning("Agent task %s refused during SSE streaming: %s", completion_id, exc)
+                else:
+                    logger.error("Agent task %s failed during SSE streaming: %s", completion_id, exc)
             completed, is_partial, is_failed, err_msg = _result_flags(result)
             if agent_error is not None:
                 is_failed = True

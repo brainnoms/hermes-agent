@@ -92,6 +92,17 @@ async def _webhook_head(authority, _actor, _ref):
     return row.admission_id
 
 
+async def _api_lane_head(authority, _actor, _ref):
+    # An api_server chat turn (QUEUE-FULL t_789f27ba): the real warm-ping lane — principal 'api',
+    # payload stamped api_turn_v1. Stateless HTTP: its response died with the old epoch and no
+    # channel carries the ⏸️ resend notice, so nobody can be asked to resend it.
+    row = admit_session_input(authority.db, epoch=authority.epoch, principal_id='api',
+                              session_id='s', request_id='chatcmpl-lost',
+                              payload={'text': 'HEAD', 'api_turn_v1': {
+                                  'history': None, 'run_owner_scope': 'scope-1', 'settings': {}}})
+    return row['admission_id']
+
+
 async def _person_head(authority, actor, ref):
     receipt = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
     return receipt.admission_id
@@ -102,8 +113,8 @@ def _statuses(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('admit_head', [_automation_head, _cron_head, _webhook_head],
-                         ids=['local_automation_v1', 'cron', 'webhook_delivery'])
+@pytest.mark.parametrize('admit_head', [_automation_head, _cron_head, _webhook_head, _api_lane_head],
+                         ids=['local_automation_v1', 'cron', 'webhook_delivery', 'api_turn_v1'])
 async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path, monkeypatch, admit_head):
     executed = []
     store, authority, head_id, follower_id = await _lost_head_then_restart(tmp_path, monkeypatch, executed, admit_head)

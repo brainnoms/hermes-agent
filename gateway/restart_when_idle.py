@@ -110,6 +110,22 @@ async def await_idle(runner) -> bool:
         force = runner._restart_force_event = asyncio.Event()
     if _idle(runner) or force.is_set():
         return not force.is_set()
+    # Managed worker turns (kanban cards, Bot Chat) are durable, re-admissible work — their
+    # clients re-dial the next owner — so they must not pin the polite wait itself. One held or
+    # polling worker once held the whole after-turn wait for its FULL cap (t_b9436ad2), and on a
+    # supervisor-capped host the kill at the cap then amputated exactly the turns #77184 defers to
+    # protect. The same idempotent cooperative Stop the drain sends at drain start rides here at
+    # WAIT start: a yielding worker settles at its next frame boundary in seconds; a wedged one
+    # escalates through the owner loop's STOP_ACK_SECONDS terminate. In-process chat agents stay
+    # untouched and keep their natural wait (#77184 unchanged). (t_f5ec8233 lane, ported onto the
+    # restart_when_idle refactor.)
+    from gateway.run_runtime import stop_managed_turns
+    _wait_yielded = stop_managed_turns(runner, runner._shutdown_interrupt_reason())
+    if _wait_yielded:
+        logger.info(
+            "Restart deferred: cooperative Stop sent to %d managed worker turn(s) at wait start",
+            _wait_yielded,
+        )
     warn_every = float(getattr(runner, "_restart_after_turn_timeout", 0.0) or 0.0)
     logger.info("Restart requested; waiting for idle while serving normally (warn after %.0fs): %s",
                 warn_every, _log_view(runner._describe_active_work()))
