@@ -96,11 +96,12 @@ async def _api_lane_head(authority, _actor, _ref):
     # An api_server chat turn (QUEUE-FULL t_789f27ba): the real warm-ping lane — principal 'api',
     # payload stamped api_turn_v1. Stateless HTTP: its response died with the old epoch and no
     # channel carries the ⏸️ resend notice, so nobody can be asked to resend it.
-    row = admit_session_input(authority.db, epoch=authority.epoch, principal_id='api',
-                              session_id='s', request_id='chatcmpl-lost',
-                              payload={'text': 'HEAD', 'api_turn_v1': {
-                                  'history': None, 'run_owner_scope': 'scope-1', 'settings': {}}})
-    return row['admission_id']
+    row, _created = authority.persistence.admissions.admit(
+        epoch=authority.epoch, principal_id='api',
+        session_id='s', request_id='chatcmpl-lost',
+        payload={'text': 'HEAD', 'api_turn_v1': {
+            'history': None, 'run_owner_scope': 'scope-1', 'settings': {}}})
+    return row.admission_id
 
 
 async def _person_head(authority, actor, ref):
