@@ -36,7 +36,7 @@ def _content(msg):
 
 
 def _llm_plain(text):
-    async def _fake(cfg, messages, tools):
+    async def _fake(cfg, messages, tools, on_content=None):
         return {"choices": [{"message": {"role": "assistant", "content": text}}]}
     return _fake
 
@@ -44,7 +44,7 @@ def _llm_plain(text):
 def _llm_seq(*msgs):
     it = iter(msgs)
 
-    async def _fake(cfg, messages, tools):
+    async def _fake(cfg, messages, tools, on_content=None):
         return {"choices": [{"message": next(it)}]}
     return _fake
 
@@ -77,7 +77,7 @@ async def test_direct_answer_never_touches_big_brain(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_execute_services_reads_back_without_big_brain(monkeypatch):
-    async def _fake_llm(cfg, messages, tools):
+    async def _fake_llm(cfg, messages, tools, on_content=None):
         # first round asks for a service call; second round reads it back
         called = any(m.get("role") == "tool" for m in messages)
         if called:
@@ -111,7 +111,7 @@ async def test_escalate_is_a_countable_tool_call(monkeypatch):
     monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
     spoken = []
 
-    def _fake_stall(cfg, text):
+    def _fake_stall(cfg, text, target, voice):
         spoken.append(text)
     monkeypatch.setattr(vg, "_speak_stall", _fake_stall)
     adapter = _Adapter()
@@ -134,7 +134,7 @@ async def test_out_of_envelope_domain_escalates(monkeypatch):
     monkeypatch.setattr(vg, "_reflex_llm", _llm_seq(_tool_call(
         "execute_services", {"domain": "homeassistant", "service": "restart", "service_data": {}})))
     monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
-    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text: None)
+    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text, target, voice: None)
     adapter = _Adapter()
     resp = await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "restart the router"},
                                 user_message="restart the router", history=[], completion_id="c4",
@@ -146,11 +146,11 @@ async def test_out_of_envelope_domain_escalates(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reflex_failure_fails_open_to_big_brain(monkeypatch):
-    async def _down(cfg, messages, tools):
+    async def _down(cfg, messages, tools, on_content=None):
         raise RuntimeError("cerebro down")
     monkeypatch.setattr(vg, "_reflex_llm", _down)
     monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
-    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text: None)
+    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text, target, voice: None)
     adapter = _Adapter()
     resp = await vg.handle_turn(adapter, _cfg(), run_kwargs={"user_message": "hello"},
                                 user_message="hello", history=[], completion_id="c5",
@@ -198,7 +198,7 @@ async def test_direct_answer_carries_clock_date_envelope(monkeypatch):
     # or `direct` time answers hallucinate ("10:00 AM" at 10:21).
     seen = {}
 
-    async def _capture(cfg, messages, tools):
+    async def _capture(cfg, messages, tools, on_content=None):
         seen["system"] = messages[0]["content"]
         return {"choices": [{"message": {"role": "assistant", "content": "It is 9:41 pm."}}]}
     monkeypatch.setattr(vg, "_reflex_llm", _capture)
@@ -229,7 +229,7 @@ async def test_direct_tool_marker_fails_open(monkeypatch):
     monkeypatch.setattr(vg, "_reflex_llm", _llm_plain(
         "Living room lights off [tool: execute_services → ok]"))
     monkeypatch.setattr(vg, "truth_snapshot", _noop_snapshot())
-    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text: None)
+    monkeypatch.setattr(vg, "_speak_stall", lambda cfg, text, target, voice: None)
     adapter = _Adapter()
     resp = await vg.handle_turn(adapter, _cfg(),
                                 run_kwargs={"user_message": "living room lights off"},
@@ -245,7 +245,7 @@ async def test_direct_tool_marker_fails_open(monkeypatch):
 async def test_tool_route_readback_keeps_marker_without_escalating(monkeypatch):
     # The marker is forbidden on `direct` only; a readback that DID call the service
     # stays on the tool route even if the marker leaks into its prose.
-    async def _fake_llm(cfg, messages, tools):
+    async def _fake_llm(cfg, messages, tools, on_content=None):
         if any(m.get("role") == "tool" for m in messages):
             return {"choices": [{"message": {"role": "assistant",
                                              "content": "Entry light on [tool: execute_services → ok]."}}]}
@@ -324,7 +324,7 @@ async def test_execute_services_kills_stale_roster_before_next_turn(monkeypatch)
         house[data["entity_id"]] = "on" if service == "turn_on" else "off"
         return f"Called {domain}.{service} on {data['entity_id']}; result: {data['entity_id']}."
 
-    async def _fake_llm(cfg, messages, tools):
+    async def _fake_llm(cfg, messages, tools, on_content=None):
         if any(m.get("role") == "tool" for m in messages):
             return {"choices": [{"message": {"role": "assistant", "content": "Floor lamp on."}}]}
         return {"choices": [{"message": _tool_call(
