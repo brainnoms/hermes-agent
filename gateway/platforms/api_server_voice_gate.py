@@ -782,9 +782,9 @@ async def handle_turn(adapter, cfg: GateConfig, *, run_kwargs: dict, user_messag
 
     snapshot = await truth_snapshot(cfg)
     system = (_REFLEX_SYSTEM
-              + "\n\n" + envelope_clock()
-              + "\nHouse device list:\n"
-              + (snapshot or "(roster unavailable — escalate device questions)"))
+              + "\n\nHouse device list:\n"
+              + (snapshot or "(roster unavailable — escalate device questions)")
+              + "\n" + envelope_clock())
     messages = [{"role": "system", "content": system}
                 ] + _history_tail(history, user_text) + [{"role": "user", "content": user_text}]
     tools = [_EXECUTE_TOOL, _ESCALATE_TOOL]
