@@ -1313,6 +1313,14 @@ class OpenAICompatRoutesMixin:
             completion_id=completion_id, model_name=model_name, created=created,
             session_id=session_id, gateway_session_key=gateway_session_key,
             source=source, on_delta=queue.put_nowait))
+        # GATE-STREAM-WAKE (t_e53ba0f6): completion sentinel. Without it the writer's
+        # wait_for below only wakes on a queue item or the 10 s keepalive timeout, so a
+        # compact single-unit answer (time/date) pays the full keepalive before its
+        # [DONE] tail. The None wakes the wait the moment handle_turn finishes; the
+        # existing `if piece:` guard skips it and the next iteration breaks on
+        # turn_task.done(). Mid-turn escalate keepalives are undisturbed — the sentinel
+        # fires only at completion, so long big-brain turns still warm the socket.
+        turn_task.add_done_callback(lambda t: queue.put_nowait(None))
 
         def _chunk(delta: dict, finish_reason=None, **extra) -> dict:
             return {"id": completion_id, "object": "chat.completion.chunk", "created": created,
